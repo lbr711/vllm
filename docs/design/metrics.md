@@ -2,6 +2,45 @@
 
 vLLM exposes a rich set of metrics to support observability and capacity planning for the V1 engine.
 
+## Prefill phase time coverage
+
+Enable `--prefill-phase-metrics-interval 3` to publish
+`vllm:prefill_phase_utilization{model_name="...",engine="..."}` on `/metrics`.
+The value is a fraction from 0 to 1 for the last completed, fixed three-second
+window. Any finite positive interval is supported if representable by the
+monotonic clock; zero (the default) disables the feature. Log stats must be
+enabled. The gauge initially reads zero until the first window completes.
+
+This metric measures the union of request-prefill phases within each DP engine:
+from first scheduling until the first generated token or request termination.
+Chunked-prefill gaps and preemptions within that phase remain included.
+Overlapping requests count once, resumed requests do not start a second phase,
+and cancellation closes the phase. Waiting before first scheduling and waiting
+for P-to-D transfer after the first token are excluded. A request's full decode
+completion is not required to close its prefill phase.
+
+The scheduler observes these lifecycle transitions with its local monotonic
+clock. An independent CPU sampler advances window boundaries and publishes even
+when no request completes or the engine is idle. It uses an online difference
+sweep (an active request set), with memory proportional to active prefills,
+not a dense array indexed by elapsed runtime. It adds no device events, device
+synchronization, per-token hook, or per-request logging. The lifecycle hooks
+take a short lock; overhead is not zero and needs validation on the target
+workload. In the standard `vllm serve` multiprocess setup, engine gauges are
+read by the existing Prometheus multiprocess collector.
+
+This is **request-phase time coverage**, not measured NPU/GPU execution time,
+hardware utilization, or throughput-capacity utilization. It does not change
+existing request histograms or coordinator capacity planning. For example:
+
+```promql
+100 * vllm:prefill_phase_utilization
+```
+
+For equally weighted DP engines, select one deployment and take the average
+across its distinct engine series; do not sum percentages or include duplicate
+scrape targets. TP/EP workers do not each contribute another scheduler gauge.
+
 ## Objectives
 
 - Provide comprehensive coverage of engine and request level metrics to aid production monitoring.

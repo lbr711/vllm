@@ -61,6 +61,7 @@ from vllm.v1.kv_cache_interface import (
     is_mamba_prefill_checkpoint_valid,
 )
 from vllm.v1.metrics.perf import ModelMetrics, PerfStats
+from vllm.v1.metrics.prefill_phase import PrefillPhaseMetrics
 from vllm.v1.metrics.stats import (
     PrefixCacheStats,
     RequestSpecDecodeMetrics,
@@ -409,6 +410,17 @@ class Scheduler(SchedulerInterface):
         # In-flight requests still prefilling (prefill chunks + in-progress
         # async KV loads). Their remaining-block reservation gates async loads.
         self._inflight_prefills: set[Request] = set()
+
+        self.prefill_phase_metrics: PrefillPhaseMetrics | None = None
+        phase_interval = self.observability_config.prefill_phase_metrics_interval
+        if phase_interval > 0:
+            if not self.log_stats:
+                raise ValueError("Prefill phase metrics require log stats")
+            self.prefill_phase_metrics = PrefillPhaseMetrics(
+                phase_interval,
+                self.vllm_config.model_config.served_model_name,
+                self.parallel_config.data_parallel_rank,
+            )
 
     def _mamba_block_aligned_split(
         self,
@@ -1239,6 +1251,7 @@ class Scheduler(SchedulerInterface):
                     continue
 
                 self.running.append(request)
+                self._record_prefill_phase_start(request)
                 if num_external_computed_tokens > 0:
                     # load_kv_async is False here
                     has_sync_kv_loads = True
@@ -2051,6 +2064,13 @@ class Scheduler(SchedulerInterface):
                 request.status = RequestStatus.FINISHED_STOPPED
                 stopped = True
 
+            if (
+                self.prefill_phase_metrics is not None
+                and num_output_tokens_before == 0
+                and (new_token_ids or stopped)
+            ):
+                self.prefill_phase_metrics.end_request(req_id)
+
             if new_token_ids and not self.structured_output_manager.accept_tokens(
                 request, new_token_ids
             ):
@@ -2558,11 +2578,17 @@ class Scheduler(SchedulerInterface):
 
         return valid_requests
 
+    def _record_prefill_phase_start(self, request: Request) -> None:
+        if self.prefill_phase_metrics is not None and request.num_output_tokens == 0:
+            self.prefill_phase_metrics.start_request(request.request_id)
+
     def _free_request(
         self, request: Request, delay_free_blocks: bool = False
     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
         assert request.is_finished()
 
+        if self.prefill_phase_metrics is not None:
+            self.prefill_phase_metrics.end_request(request.request_id)
         self._inflight_prefills.discard(request)
         connector_delay_free_blocks, kv_xfer_params = self._connector_finished(request)
 
@@ -2816,6 +2842,8 @@ class Scheduler(SchedulerInterface):
 
     def shutdown(self) -> None:
         logger.debug_once("[shutdown] Scheduler: start")
+        if self.prefill_phase_metrics is not None:
+            self.prefill_phase_metrics.shutdown()
         if self.kv_event_publisher:
             self.kv_event_publisher.shutdown()
         if self.connector is not None:

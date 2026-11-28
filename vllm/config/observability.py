@@ -77,6 +77,15 @@ class ObservabilityConfig:
     enable_mfu_metrics: bool = False
     """Enable Model FLOPs Utilization (MFU) metrics."""
 
+    prefill_phase_metrics_interval: float = Field(
+        default=0.0, ge=0, allow_inf_nan=False
+    )
+    """Window in seconds for request-prefill phase coverage metrics.
+    Zero disables collection. Positive values enable one CPU sampler per
+    scheduler, measuring the union from first scheduling to first token or
+    termination, including waits within that phase. Requires log stats.
+    """
+
     enable_mm_processor_stats: bool = False
     """Enable collection of timing statistics for multimodal processor operations.
     This is for internal use only (e.g., benchmarks) and is not exposed as a CLI

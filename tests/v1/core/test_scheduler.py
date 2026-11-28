@@ -132,6 +132,77 @@ def test_add_requests():
         assert len(scheduler.waiting) == i + 1
 
 
+@pytest.mark.parametrize("async_scheduling", [False, True])
+@pytest.mark.parametrize("termination", ["first_token", "abort"])
+def test_prefill_phase_coverage_spans_chunks_until_first_token_or_abort(
+    async_scheduling, termination, tmp_path, monkeypatch
+):
+    from prometheus_client import CollectorRegistry
+    from transformers import OPTConfig
+
+    from vllm.platforms import current_platform
+    from vllm.v1.metrics.prefill_phase import PrefillPhaseMetrics
+
+    monkeypatch.setattr(current_platform, "device_type", "cpu")
+    model_path = tmp_path / "model"
+    OPTConfig(architectures=["OPTForCausalLM"]).save_pretrained(model_path)
+    scheduler = create_scheduler(
+        model=str(model_path),
+        skip_tokenizer_init=True,
+        max_num_batched_tokens=16,
+        max_model_len=64,
+        enable_chunked_prefill=True,
+        async_scheduling=async_scheduling,
+    )
+    now = [0.0]
+    metrics = PrefillPhaseMetrics(
+        3, "test", 0, registry=CollectorRegistry(), clock=lambda: now[0]
+    )
+    scheduler.prefill_phase_metrics = metrics
+    request = create_requests(num_requests=1, num_tokens=32)[0]
+    try:
+        scheduler.add_request(request)
+        first_chunk = scheduler.schedule()
+        now[0] = 0.5
+        scheduler.update_from_output(
+            first_chunk,
+            ModelRunnerOutput(
+                req_ids=[request.request_id],
+                req_id_to_index={request.request_id: 0},
+                sampled_token_ids=[[]],
+                logprobs=None,
+                prompt_logprobs_dict={},
+                pooler_output=[],
+            ),
+        )
+        now[0] = 3.0
+        assert metrics.publish() == 1.0
+        now[0] = 4.5
+        if termination == "abort":
+            scheduler.finish_requests(
+                request.request_id, RequestStatus.FINISHED_ABORTED
+            )
+        else:
+            next_chunk = scheduler.schedule()
+            scheduler.update_from_output(
+                next_chunk,
+                ModelRunnerOutput(
+                    req_ids=[request.request_id],
+                    req_id_to_index={request.request_id: 0},
+                    sampled_token_ids=[[0]],
+                    logprobs=None,
+                    prompt_logprobs_dict={},
+                    pooler_output=[],
+                ),
+            )
+        now[0] = 6.0
+        assert metrics.publish() == 0.5
+        now[0] = 9.0
+        assert metrics.publish() == 0.0
+    finally:
+        scheduler.shutdown()
+
+
 def test_routed_experts_prompt_start_at_prompt_end():
     """A prompt-end offset should return empty routing data, not crash."""
     scheduler = create_scheduler()
