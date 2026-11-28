@@ -311,6 +311,13 @@ class LLMEngine:
         with record_function_or_nullcontext("llm_engine step: get_output"):
             outputs = self.engine_core.get_output()
 
+        if outputs.prefill_phase_utilization is not None:
+            if self.logger_manager is not None:
+                self.logger_manager.record_prefill_phase(
+                    outputs.prefill_phase_utilization, outputs.engine_index
+                )
+            return []
+
         # 2) Process EngineCoreOutputs.
         with record_function_or_nullcontext("llm_engine step: process_outputs"):
             iteration_stats = (

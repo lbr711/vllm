@@ -7,8 +7,6 @@ import threading
 import time
 from collections.abc import Callable
 
-from prometheus_client import REGISTRY, CollectorRegistry, Gauge
-
 
 class PrefillPhaseCoverage:
     """Sweep ordered request events without storing a growing time axis.
@@ -67,27 +65,15 @@ class PrefillPhaseMetrics:
     def __init__(
         self,
         window_seconds: float,
-        model_name: str,
-        engine_index: int,
         *,
-        registry: CollectorRegistry = REGISTRY,
         clock: Callable[[], float] = time.monotonic,
     ):
         self._clock = clock
         self._coverage = PrefillPhaseCoverage(window_seconds, clock())
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
-        self._registry = registry
-        self._metric = Gauge(
-            "vllm:prefill_phase_utilization",
-            "Fraction of the last completed window with at least one request "
-            "between first scheduling and first token or termination. Includes "
-            "in-phase waits; not device execution utilization.",
-            labelnames=["model_name", "engine"],
-            multiprocess_mode="livemostrecent",
-            registry=registry,
-        )
-        self._gauge = self._metric.labels(model_name, str(engine_index))
+        self._publisher: Callable[[float], None] | None = None
+        self._published_window_start = self._coverage.window_start
         self._thread = threading.Thread(
             target=self._run, name="prefill-phase-metrics", daemon=True
         )
@@ -106,9 +92,22 @@ class PrefillPhaseMetrics:
     def publish(self) -> float | None:
         with self._lock:
             utilization = self._coverage.advance(self._clock())
-            if utilization is not None:
-                self._gauge.set(utilization)
+            if (
+                utilization is not None
+                and self._coverage.window_start != self._published_window_start
+                and self._publisher is not None
+            ):
+                self._publisher(utilization)
+                self._published_window_start = self._coverage.window_start
             return utilization
+
+    def set_publisher(self, publisher: Callable[[float], None]) -> None:
+        with self._lock:
+            self._publisher = publisher
+
+    def latest_utilization(self) -> float | None:
+        with self._lock:
+            return self._coverage.latest_utilization
 
     def _run(self) -> None:
         while not self._stop_event.is_set():
@@ -123,5 +122,3 @@ class PrefillPhaseMetrics:
     def shutdown(self) -> None:
         self._stop_event.set()
         self._thread.join()
-        self._gauge.set(0.0)
-        self._registry.unregister(self._metric)

@@ -1129,6 +1129,13 @@ class EngineCoreProc(EngineCore):
             )
             self.output_thread.start()
 
+            if self.scheduler.prefill_phase_metrics is not None:
+                self.scheduler.prefill_phase_metrics.set_publisher(
+                    lambda value: self._publish_prefill_phase(
+                        value, len(addresses.outputs)
+                    )
+                )
+
             # Don't complete handshake until DP coordinator ready message is
             # received.
             while not ready_event.wait(timeout=10):
@@ -1412,6 +1419,15 @@ class EngineCoreProc(EngineCore):
             self._maybe_publish_request_counts()
 
         raise SystemExit
+
+    def _publish_prefill_phase(self, utilization: float, client_count: int) -> None:
+        for client_index in range(client_count):
+            self.output_queue.put_nowait(
+                (
+                    client_index,
+                    EngineCoreOutputs(prefill_phase_utilization=utilization),
+                )
+            )
 
     def _maybe_publish_request_counts(self):
         if not self.publish_dp_lb_stats:

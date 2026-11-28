@@ -1,16 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import json
+import asyncio
 import math
-import os
 import random
-import subprocess
-import sys
 import time
 
 import pytest
-from prometheus_client import CollectorRegistry
+from prometheus_client import CollectorRegistry, Gauge, generate_latest
 
 from vllm.v1.metrics.prefill_phase import PrefillPhaseCoverage, PrefillPhaseMetrics
 
@@ -96,12 +93,11 @@ def test_window_results_match_independent_interval_union(window_seconds):
             assert coverage.advance(timestamp) == pytest.approx(total / window_seconds)
 
 
-def test_exported_gauge_uses_completed_window_and_engine_labels():
-    registry = CollectorRegistry()
+def test_sampler_publishes_each_completed_window_once():
     now = [0.0]
-    metrics = PrefillPhaseMetrics(
-        3.0, "model", 7, registry=registry, clock=lambda: now[0]
-    )
+    published = []
+    metrics = PrefillPhaseMetrics(3.0, clock=lambda: now[0])
+    metrics.set_publisher(published.append)
     try:
         now[0] = 1.0
         metrics.start_request("request")
@@ -109,25 +105,25 @@ def test_exported_gauge_uses_completed_window_and_engine_labels():
         metrics.end_request("request")
         now[0] = 3.0
         assert metrics.publish() == pytest.approx(1 / 3)
-        assert registry.get_sample_value(
-            "vllm:prefill_phase_utilization", {"model_name": "model", "engine": "7"}
-        ) == pytest.approx(1 / 3)
+        metrics.publish()
+        assert published == pytest.approx([1 / 3])
+        now[0] = 6.0
+        metrics.publish()
+        assert published == pytest.approx([1 / 3, 0])
     finally:
         metrics.shutdown()
     assert not metrics._thread.is_alive()
 
 
 def test_sampler_publishes_without_request_completion_or_new_outputs():
-    registry = CollectorRegistry()
-    metrics = PrefillPhaseMetrics(0.02, "model", 0, registry=registry)
+    published = []
+    metrics = PrefillPhaseMetrics(0.02)
+    metrics.set_publisher(published.append)
     try:
         metrics.start_request("long-request")
         deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline:
-            value = registry.get_sample_value(
-                "vllm:prefill_phase_utilization", {"model_name": "model", "engine": "0"}
-            )
-            if value == pytest.approx(1.0):
+            if published and published[-1] == pytest.approx(1.0):
                 break
             time.sleep(0.01)
         else:
@@ -135,10 +131,7 @@ def test_sampler_publishes_without_request_completion_or_new_outputs():
         metrics.end_request("long-request")
         deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline:
-            value = registry.get_sample_value(
-                "vllm:prefill_phase_utilization", {"model_name": "model", "engine": "0"}
-            )
-            if value == 0.0:
+            if published and published[-1] == 0.0:
                 break
             time.sleep(0.01)
         else:
@@ -147,36 +140,128 @@ def test_sampler_publishes_without_request_completion_or_new_outputs():
         metrics.shutdown()
 
 
-def test_multiprocess_scrape_reads_engine_process_gauge(tmp_path):
-    script = """
-import json
-from prometheus_client import CollectorRegistry, multiprocess
-from vllm.v1.metrics.prefill_phase import PrefillPhaseMetrics
-now = [0.0]
-metrics = PrefillPhaseMetrics(3, 'model', 4, clock=lambda: now[0])
-try:
-    metrics.start_request('request')
-    now[0] = 1.5
-    metrics.end_request('request')
-    now[0] = 3
-    metrics.publish()
-    scrape_registry = CollectorRegistry()
-    multiprocess.MultiProcessCollector(scrape_registry)
-    print(json.dumps(scrape_registry.get_sample_value(
-        'vllm:prefill_phase_utilization', {'model_name': 'model', 'engine': '4'})))
-finally:
-    metrics.shutdown()
-"""
-    environment = dict(os.environ, PROMETHEUS_MULTIPROC_DIR=str(tmp_path))
-    result = subprocess.run(
-        [sys.executable, "-c", script],
-        env=environment,
-        text=True,
-        capture_output=True,
-        check=True,
-        timeout=60,
+def test_dp_client_export_does_not_require_shared_prometheus_directory(monkeypatch):
+    from queue import Queue
+    from types import SimpleNamespace
+
+    from vllm.v1.engine import EngineCoreOutputs
+    from vllm.v1.engine.core import EngineCoreProc
+    from vllm.v1.metrics.loggers import PrometheusStatLogger, StatLoggerManager
+    from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
+
+    monkeypatch.delenv("PROMETHEUS_MULTIPROC_DIR", raising=False)
+    output_queue = Queue()
+    engine = SimpleNamespace(output_queue=output_queue)
+    EngineCoreProc._publish_prefill_phase(engine, 0.5, client_count=2)
+    for client_index in range(2):
+        destination, output = output_queue.get_nowait()
+        assert destination == client_index
+        output.engine_index = 7  # process_output_sockets supplies this rank
+        received = MsgpackDecoder(EngineCoreOutputs).decode(
+            MsgpackEncoder().encode(output)
+        )
+        registry = CollectorRegistry()
+        gauge = Gauge(
+            "vllm:prefill_phase_utilization",
+            "coverage",
+            ["model_name", "engine"],
+            registry=registry,
+        )
+        logger = PrometheusStatLogger.__new__(PrometheusStatLogger)
+        logger.gauge_prefill_phase = {7: gauge.labels("model", "7")}
+        manager = StatLoggerManager.__new__(StatLoggerManager)
+        manager.stat_loggers = [logger]
+        manager.record_prefill_phase(
+            received.prefill_phase_utilization, received.engine_index
+        )
+        assert (
+            registry.get_sample_value(
+                "vllm:prefill_phase_utilization", {"model_name": "model", "engine": "7"}
+            )
+            == 0.5
+        )
+        assert b'engine="7"' in generate_latest(registry)
+        assert received.scheduler_stats is None
+        assert not received.outputs
+    assert output_queue.empty()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("utilization", [0.0, 0.5])
+async def test_async_dp_client_forwards_metric_only_packets(utilization):
+    from types import SimpleNamespace
+
+    from vllm.v1.engine import EngineCoreOutputs
+    from vllm.v1.engine.core_client import AsyncMPClient
+    from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
+
+    incoming = asyncio.Queue()
+
+    class OutputSocket:
+        async def recv_multipart(self, copy):
+            return await incoming.get()
+
+    class Client:
+        pass
+
+    client = Client()
+    client.decoder = MsgpackDecoder(EngineCoreOutputs)
+    client.utility_results = {}
+    client.outputs_queue = asyncio.Queue()
+    client.resources = SimpleNamespace(
+        output_queue_task=None,
+        output_socket=OutputSocket(),
+        validate_alive=lambda frames: None,
     )
-    assert json.loads(result.stdout.strip().splitlines()[-1]) == 0.5
+    AsyncMPClient._ensure_output_queue_task(client)
+    try:
+        incoming.put_nowait(
+            MsgpackEncoder().encode(
+                EngineCoreOutputs(engine_index=7, prefill_phase_utilization=utilization)
+            )
+        )
+        received = await asyncio.wait_for(client.outputs_queue.get(), timeout=2)
+        assert received.prefill_phase_utilization == utilization
+        assert received.engine_index == 7
+    finally:
+        client.resources.output_queue_task.cancel()
+        await client.resources.output_queue_task
+
+
+@pytest.mark.asyncio
+async def test_api_handler_exports_metric_packet_without_touching_request_stats():
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from vllm.v1.engine import EngineCoreOutputs
+    from vllm.v1.engine.async_llm import AsyncLLM
+
+    incoming = asyncio.Queue()
+    logger = MagicMock()
+    exported = asyncio.Event()
+    logger.record_prefill_phase.side_effect = lambda value, rank: exported.set()
+    output_processor = MagicMock()
+    frontend = SimpleNamespace(
+        engine_core=SimpleNamespace(get_output_async=incoming.get),
+        output_processor=output_processor,
+        log_stats=True,
+        logger_manager=logger,
+        renderer=SimpleNamespace(mm_processor_cache=None),
+        output_handler=None,
+    )
+    AsyncLLM._run_output_handler(frontend)
+    try:
+        incoming.put_nowait(
+            EngineCoreOutputs(engine_index=7, prefill_phase_utilization=0.0)
+        )
+        await asyncio.wait_for(exported.wait(), timeout=2)
+        logger.record_prefill_phase.assert_called_once_with(0.0, 7)
+        logger.record.assert_not_called()
+        output_processor.update_scheduler_stats.assert_not_called()
+    finally:
+        frontend.output_handler.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await frontend.output_handler
 
 
 def test_cli_configuration_reaches_observability_config(monkeypatch):

@@ -787,6 +787,12 @@ class AsyncLLM(EngineClient):
                 while True:
                     # 1) Pull EngineCoreOutputs from the EngineCore.
                     outputs = await engine_core.get_output_async()
+                    if outputs.prefill_phase_utilization is not None:
+                        if logger_ref[0] is not None:
+                            logger_ref[0].record_prefill_phase(
+                                outputs.prefill_phase_utilization, outputs.engine_index
+                            )
+                        continue
                     num_outputs = len(outputs.outputs)
 
                     iteration_stats = (

@@ -213,6 +213,8 @@ class SchedulerStats:
 
     perf_stats: PerfStats | None = None
 
+    prefill_phase_utilization: float | None = None
+
 
 @dataclass
 class RequestStateStats:

@@ -26,8 +26,13 @@ sweep (an active request set), with memory proportional to active prefills,
 not a dense array indexed by elapsed runtime. It adds no device events, device
 synchronization, per-token hook, or per-request logging. The lifecycle hooks
 take a short lock; overhead is not zero and needs validation on the target
-workload. In the standard `vllm serve` multiprocess setup, engine gauges are
-read by the existing Prometheus multiprocess collector.
+workload. The sampler sends completed windows through EngineCore's output
+channel to connected API servers. Each API server registers and exports the
+gauge using its existing Prometheus logger. This also supports distributed DP
+with one client/API server, without a shared `PROMETHEUS_MULTIPROC_DIR` or
+filesystem between the engine and API server. Metric-only notifications do not
+reset request, queue, or cache statistics. In-process engines receive the latest
+value through scheduler statistics.
 
 This is **request-phase time coverage**, not measured NPU/GPU execution time,
 hardware utilization, or throughput-capacity utilization. It does not change

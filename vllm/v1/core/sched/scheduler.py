@@ -418,8 +418,6 @@ class Scheduler(SchedulerInterface):
                 raise ValueError("Prefill phase metrics require log stats")
             self.prefill_phase_metrics = PrefillPhaseMetrics(
                 phase_interval,
-                self.vllm_config.model_config.served_model_name,
-                self.parallel_config.data_parallel_rank,
             )
 
     def _mamba_block_aligned_split(
@@ -2808,6 +2806,11 @@ class Scheduler(SchedulerInterface):
             kv_connector_stats.to_dict() if kv_connector_stats else None
         )
         return SchedulerStats(
+            prefill_phase_utilization=(
+                self.prefill_phase_metrics.latest_utilization()
+                if self.prefill_phase_metrics is not None
+                else None
+            ),
             num_running_reqs=len(self.running),
             num_waiting_reqs=len(self.waiting),
             num_skipped_waiting_reqs=len(self.skipped_waiting),

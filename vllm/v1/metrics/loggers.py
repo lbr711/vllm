@@ -71,6 +71,10 @@ class StatLoggerBase(ABC):
     def record_sleep_state(self, is_awake: int, level: int):  # noqa
         pass
 
+    def record_prefill_phase(self, utilization: float, engine_idx: int):  # noqa: B027
+        """Optional export hook; request logging remains unchanged."""
+        pass
+
 
 def load_stat_logger_plugin_factories() -> list[StatLoggerFactory]:
     factories: list[StatLoggerFactory] = []
@@ -478,6 +482,19 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
             idx: [model_name, str(idx)] for idx in engine_indexes
         }
         per_engine_labelvalues = self.per_engine_labelvalues
+
+        self.gauge_prefill_phase: dict[int, Gauge] = {}
+        if vllm_config.observability_config.prefill_phase_metrics_interval > 0:
+            gauge_prefill_phase = self._gauge_cls(
+                name="vllm:prefill_phase_utilization",
+                documentation="Request prefill phase time coverage in the last "
+                "completed window, including in-phase waits; not device utilization.",
+                labelnames=labelnames,
+                multiprocess_mode="mostrecent",
+            )
+            self.gauge_prefill_phase = create_metric_per_engine(
+                gauge_prefill_phase, per_engine_labelvalues
+            )
 
         self.spec_decoding_prom = self._spec_decoding_cls(
             vllm_config.speculative_config,
@@ -1023,6 +1040,10 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
     ):
         """Log to prometheus."""
         if scheduler_stats is not None:
+            if scheduler_stats.prefill_phase_utilization is not None:
+                self.record_prefill_phase(
+                    scheduler_stats.prefill_phase_utilization, engine_idx
+                )
             self.gauge_scheduler_running[engine_idx].set(
                 scheduler_stats.num_running_reqs
             )
@@ -1178,6 +1199,9 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
                     finished_request.max_tokens_param
                 )
 
+    def record_prefill_phase(self, utilization: float, engine_idx: int):
+        self.gauge_prefill_phase[engine_idx].set(utilization)
+
     def record_sleep_state(self, sleep: int = 0, level: int = 0):
         awake = 1
         discard_all = 0
@@ -1285,6 +1309,10 @@ class StatLoggerManager:
     def record_sleep_state(self, sleep: int = 0, level: int = 0):
         for logger in self.stat_loggers:
             logger.record_sleep_state(sleep, level)
+
+    def record_prefill_phase(self, utilization: float, engine_idx: int):
+        for stat_logger in self.stat_loggers:
+            stat_logger.record_prefill_phase(utilization, engine_idx)
 
     def log(self):
         for logger in self.stat_loggers:

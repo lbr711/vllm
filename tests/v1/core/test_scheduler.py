@@ -137,7 +137,6 @@ def test_add_requests():
 def test_prefill_phase_coverage_spans_chunks_until_first_token_or_abort(
     async_scheduling, termination, tmp_path, monkeypatch
 ):
-    from prometheus_client import CollectorRegistry
     from transformers import OPTConfig
 
     from vllm.platforms import current_platform
@@ -155,9 +154,7 @@ def test_prefill_phase_coverage_spans_chunks_until_first_token_or_abort(
         async_scheduling=async_scheduling,
     )
     now = [0.0]
-    metrics = PrefillPhaseMetrics(
-        3, "test", 0, registry=CollectorRegistry(), clock=lambda: now[0]
-    )
+    metrics = PrefillPhaseMetrics(3, clock=lambda: now[0])
     scheduler.prefill_phase_metrics = metrics
     request = create_requests(num_requests=1, num_tokens=32)[0]
     try:
@@ -177,6 +174,23 @@ def test_prefill_phase_coverage_spans_chunks_until_first_token_or_abort(
         )
         now[0] = 3.0
         assert metrics.publish() == 1.0
+        from prometheus_client import REGISTRY
+
+        from vllm.v1.metrics.loggers import PrometheusStatLogger
+
+        scheduler.vllm_config.observability_config.prefill_phase_metrics_interval = 3
+        prometheus_logger = PrometheusStatLogger(scheduler.vllm_config, [0])
+        prometheus_logger.record(scheduler.make_stats(), None)
+        assert (
+            REGISTRY.get_sample_value(
+                "vllm:prefill_phase_utilization",
+                {
+                    "model_name": scheduler.vllm_config.model_config.served_model_name,
+                    "engine": "0",
+                },
+            )
+            == 1.0
+        )
         now[0] = 4.5
         if termination == "abort":
             scheduler.finish_requests(
