@@ -1,29 +1,38 @@
-From 0da6baadb9303f83174e9498a72615c4f9eee799 Mon Sep 17 00:00:00 2001
+From f73f377c53da6eea2c8ab04cf914dbf2227ec294 Mon Sep 17 00:00:00 2001
 From: lbr711 <liuboru1@huawei.com>
-Date: Sat, 28 Nov 2026 22:38:56 +0800
-Subject: [PATCH] feat(metrics): add windowed prefill phase utilization
+Date: Sun, 29 Nov 2026 00:38:04 +0800
+Subject: [PATCH] feat(metrics): add prefill phase coverage with distributed DP
+ export
 
-Track the union of request prefill intervals per DP engine and publish completed windows independently of request completion. Add opt-in configuration, scheduler lifecycle hooks, documentation, and coverage tests.
+Consolidated implementation against v0.30.0, excluding packaged patch files.
 
 Co-authored-by: Codex <noreply@openai.com>
+
 Signed-off-by: lbr711 <liuboru1@huawei.com>
 ---
- docs/design/metrics.md                 |  39 +++++
- tests/v1/core/test_scheduler.py        |  71 +++++++++
- tests/v1/metrics/test_prefill_phase.py | 201 +++++++++++++++++++++++++
- vllm/config/observability.py           |   9 ++
+ docs/design/metrics.md                 |  44 ++++
+ tests/v1/core/test_scheduler.py        |  85 ++++++++
+ tests/v1/metrics/test_prefill_phase.py | 286 +++++++++++++++++++++++++
+ vllm/config/observability.py           |   9 +
  vllm/engine/arg_utils.py               |   8 +
- vllm/v1/core/sched/scheduler.py        |  28 ++++
- vllm/v1/metrics/prefill_phase.py       | 127 ++++++++++++++++
- 7 files changed, 483 insertions(+)
+ vllm/v1/core/sched/scheduler.py        |  31 +++
+ vllm/v1/engine/__init__.py             |   3 +
+ vllm/v1/engine/async_llm.py            |   6 +
+ vllm/v1/engine/core.py                 |  16 ++
+ vllm/v1/engine/core_client.py          |   6 +-
+ vllm/v1/engine/llm_engine.py           |   7 +
+ vllm/v1/metrics/loggers.py             |  28 +++
+ vllm/v1/metrics/prefill_phase.py       | 124 +++++++++++
+ vllm/v1/metrics/stats.py               |   2 +
+ 14 files changed, 654 insertions(+), 1 deletion(-)
  create mode 100644 tests/v1/metrics/test_prefill_phase.py
  create mode 100644 vllm/v1/metrics/prefill_phase.py
 
 diff --git a/docs/design/metrics.md b/docs/design/metrics.md
-index 3d108890d7..b0fb19662a 100644
+index 3d108890d7..d3fc29fce8 100644
 --- a/docs/design/metrics.md
 +++ b/docs/design/metrics.md
-@@ -2,6 +2,45 @@
+@@ -2,6 +2,50 @@
  
  vLLM exposes a rich set of metrics to support observability and capacity planning for the V1 engine.
  
@@ -51,8 +60,13 @@ index 3d108890d7..b0fb19662a 100644
 +not a dense array indexed by elapsed runtime. It adds no device events, device
 +synchronization, per-token hook, or per-request logging. The lifecycle hooks
 +take a short lock; overhead is not zero and needs validation on the target
-+workload. In the standard `vllm serve` multiprocess setup, engine gauges are
-+read by the existing Prometheus multiprocess collector.
++workload. The sampler sends completed windows through EngineCore's output
++channel to connected API servers. Each API server registers and exports the
++gauge using its existing Prometheus logger. This also supports distributed DP
++with one client/API server, without a shared `PROMETHEUS_MULTIPROC_DIR` or
++filesystem between the engine and API server. Metric-only notifications do not
++reset request, queue, or cache statistics. In-process engines receive the latest
++value through scheduler statistics.
 +
 +This is **request-phase time coverage**, not measured NPU/GPU execution time,
 +hardware utilization, or throughput-capacity utilization. It does not change
@@ -70,10 +84,10 @@ index 3d108890d7..b0fb19662a 100644
  
  - Provide comprehensive coverage of engine and request level metrics to aid production monitoring.
 diff --git a/tests/v1/core/test_scheduler.py b/tests/v1/core/test_scheduler.py
-index 061c825fc8..5a3fe36727 100644
+index 061c825fc8..4ad441f37c 100644
 --- a/tests/v1/core/test_scheduler.py
 +++ b/tests/v1/core/test_scheduler.py
-@@ -132,6 +132,77 @@ def test_add_requests():
+@@ -132,6 +132,91 @@ def test_add_requests():
          assert len(scheduler.waiting) == i + 1
  
  
@@ -82,7 +96,6 @@ index 061c825fc8..5a3fe36727 100644
 +def test_prefill_phase_coverage_spans_chunks_until_first_token_or_abort(
 +    async_scheduling, termination, tmp_path, monkeypatch
 +):
-+    from prometheus_client import CollectorRegistry
 +    from transformers import OPTConfig
 +
 +    from vllm.platforms import current_platform
@@ -100,9 +113,7 @@ index 061c825fc8..5a3fe36727 100644
 +        async_scheduling=async_scheduling,
 +    )
 +    now = [0.0]
-+    metrics = PrefillPhaseMetrics(
-+        3, "test", 0, registry=CollectorRegistry(), clock=lambda: now[0]
-+    )
++    metrics = PrefillPhaseMetrics(3, clock=lambda: now[0])
 +    scheduler.prefill_phase_metrics = metrics
 +    request = create_requests(num_requests=1, num_tokens=32)[0]
 +    try:
@@ -122,6 +133,23 @@ index 061c825fc8..5a3fe36727 100644
 +        )
 +        now[0] = 3.0
 +        assert metrics.publish() == 1.0
++        from prometheus_client import REGISTRY
++
++        from vllm.v1.metrics.loggers import PrometheusStatLogger
++
++        scheduler.vllm_config.observability_config.prefill_phase_metrics_interval = 3
++        prometheus_logger = PrometheusStatLogger(scheduler.vllm_config, [0])
++        prometheus_logger.record(scheduler.make_stats(), None)
++        assert (
++            REGISTRY.get_sample_value(
++                "vllm:prefill_phase_utilization",
++                {
++                    "model_name": scheduler.vllm_config.model_config.served_model_name,
++                    "engine": "0",
++                },
++            )
++            == 1.0
++        )
 +        now[0] = 4.5
 +        if termination == "abort":
 +            scheduler.finish_requests(
@@ -153,23 +181,20 @@ index 061c825fc8..5a3fe36727 100644
      scheduler = create_scheduler()
 diff --git a/tests/v1/metrics/test_prefill_phase.py b/tests/v1/metrics/test_prefill_phase.py
 new file mode 100644
-index 0000000000..ad48af1c6d
+index 0000000000..ef7094c380
 --- /dev/null
 +++ b/tests/v1/metrics/test_prefill_phase.py
-@@ -0,0 +1,201 @@
+@@ -0,0 +1,286 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +
-+import json
++import asyncio
 +import math
-+import os
 +import random
-+import subprocess
-+import sys
 +import time
 +
 +import pytest
-+from prometheus_client import CollectorRegistry
++from prometheus_client import CollectorRegistry, Gauge, generate_latest
 +
 +from vllm.v1.metrics.prefill_phase import PrefillPhaseCoverage, PrefillPhaseMetrics
 +
@@ -255,12 +280,11 @@ index 0000000000..ad48af1c6d
 +            assert coverage.advance(timestamp) == pytest.approx(total / window_seconds)
 +
 +
-+def test_exported_gauge_uses_completed_window_and_engine_labels():
-+    registry = CollectorRegistry()
++def test_sampler_publishes_each_completed_window_once():
 +    now = [0.0]
-+    metrics = PrefillPhaseMetrics(
-+        3.0, "model", 7, registry=registry, clock=lambda: now[0]
-+    )
++    published = []
++    metrics = PrefillPhaseMetrics(3.0, clock=lambda: now[0])
++    metrics.set_publisher(published.append)
 +    try:
 +        now[0] = 1.0
 +        metrics.start_request("request")
@@ -268,25 +292,25 @@ index 0000000000..ad48af1c6d
 +        metrics.end_request("request")
 +        now[0] = 3.0
 +        assert metrics.publish() == pytest.approx(1 / 3)
-+        assert registry.get_sample_value(
-+            "vllm:prefill_phase_utilization", {"model_name": "model", "engine": "7"}
-+        ) == pytest.approx(1 / 3)
++        metrics.publish()
++        assert published == pytest.approx([1 / 3])
++        now[0] = 6.0
++        metrics.publish()
++        assert published == pytest.approx([1 / 3, 0])
 +    finally:
 +        metrics.shutdown()
 +    assert not metrics._thread.is_alive()
 +
 +
 +def test_sampler_publishes_without_request_completion_or_new_outputs():
-+    registry = CollectorRegistry()
-+    metrics = PrefillPhaseMetrics(0.02, "model", 0, registry=registry)
++    published = []
++    metrics = PrefillPhaseMetrics(0.02)
++    metrics.set_publisher(published.append)
 +    try:
 +        metrics.start_request("long-request")
 +        deadline = time.monotonic() + 2.0
 +        while time.monotonic() < deadline:
-+            value = registry.get_sample_value(
-+                "vllm:prefill_phase_utilization", {"model_name": "model", "engine": "0"}
-+            )
-+            if value == pytest.approx(1.0):
++            if published and published[-1] == pytest.approx(1.0):
 +                break
 +            time.sleep(0.01)
 +        else:
@@ -294,10 +318,7 @@ index 0000000000..ad48af1c6d
 +        metrics.end_request("long-request")
 +        deadline = time.monotonic() + 2.0
 +        while time.monotonic() < deadline:
-+            value = registry.get_sample_value(
-+                "vllm:prefill_phase_utilization", {"model_name": "model", "engine": "0"}
-+            )
-+            if value == 0.0:
++            if published and published[-1] == 0.0:
 +                break
 +            time.sleep(0.01)
 +        else:
@@ -306,36 +327,128 @@ index 0000000000..ad48af1c6d
 +        metrics.shutdown()
 +
 +
-+def test_multiprocess_scrape_reads_engine_process_gauge(tmp_path):
-+    script = """
-+import json
-+from prometheus_client import CollectorRegistry, multiprocess
-+from vllm.v1.metrics.prefill_phase import PrefillPhaseMetrics
-+now = [0.0]
-+metrics = PrefillPhaseMetrics(3, 'model', 4, clock=lambda: now[0])
-+try:
-+    metrics.start_request('request')
-+    now[0] = 1.5
-+    metrics.end_request('request')
-+    now[0] = 3
-+    metrics.publish()
-+    scrape_registry = CollectorRegistry()
-+    multiprocess.MultiProcessCollector(scrape_registry)
-+    print(json.dumps(scrape_registry.get_sample_value(
-+        'vllm:prefill_phase_utilization', {'model_name': 'model', 'engine': '4'})))
-+finally:
-+    metrics.shutdown()
-+"""
-+    environment = dict(os.environ, PROMETHEUS_MULTIPROC_DIR=str(tmp_path))
-+    result = subprocess.run(
-+        [sys.executable, "-c", script],
-+        env=environment,
-+        text=True,
-+        capture_output=True,
-+        check=True,
-+        timeout=60,
++def test_dp_client_export_does_not_require_shared_prometheus_directory(monkeypatch):
++    from queue import Queue
++    from types import SimpleNamespace
++
++    from vllm.v1.engine import EngineCoreOutputs
++    from vllm.v1.engine.core import EngineCoreProc
++    from vllm.v1.metrics.loggers import PrometheusStatLogger, StatLoggerManager
++    from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
++
++    monkeypatch.delenv("PROMETHEUS_MULTIPROC_DIR", raising=False)
++    output_queue = Queue()
++    engine = SimpleNamespace(output_queue=output_queue)
++    EngineCoreProc._publish_prefill_phase(engine, 0.5, client_count=2)
++    for client_index in range(2):
++        destination, output = output_queue.get_nowait()
++        assert destination == client_index
++        output.engine_index = 7  # process_output_sockets supplies this rank
++        received = MsgpackDecoder(EngineCoreOutputs).decode(
++            MsgpackEncoder().encode(output)
++        )
++        registry = CollectorRegistry()
++        gauge = Gauge(
++            "vllm:prefill_phase_utilization",
++            "coverage",
++            ["model_name", "engine"],
++            registry=registry,
++        )
++        logger = PrometheusStatLogger.__new__(PrometheusStatLogger)
++        logger.gauge_prefill_phase = {7: gauge.labels("model", "7")}
++        manager = StatLoggerManager.__new__(StatLoggerManager)
++        manager.stat_loggers = [logger]
++        manager.record_prefill_phase(
++            received.prefill_phase_utilization, received.engine_index
++        )
++        assert (
++            registry.get_sample_value(
++                "vllm:prefill_phase_utilization", {"model_name": "model", "engine": "7"}
++            )
++            == 0.5
++        )
++        assert b'engine="7"' in generate_latest(registry)
++        assert received.scheduler_stats is None
++        assert not received.outputs
++    assert output_queue.empty()
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("utilization", [0.0, 0.5])
++async def test_async_dp_client_forwards_metric_only_packets(utilization):
++    from types import SimpleNamespace
++
++    from vllm.v1.engine import EngineCoreOutputs
++    from vllm.v1.engine.core_client import AsyncMPClient
++    from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
++
++    incoming = asyncio.Queue()
++
++    class OutputSocket:
++        async def recv_multipart(self, copy):
++            return await incoming.get()
++
++    class Client:
++        pass
++
++    client = Client()
++    client.decoder = MsgpackDecoder(EngineCoreOutputs)
++    client.utility_results = {}
++    client.outputs_queue = asyncio.Queue()
++    client.resources = SimpleNamespace(
++        output_queue_task=None,
++        output_socket=OutputSocket(),
++        validate_alive=lambda frames: None,
 +    )
-+    assert json.loads(result.stdout.strip().splitlines()[-1]) == 0.5
++    AsyncMPClient._ensure_output_queue_task(client)
++    try:
++        incoming.put_nowait(
++            MsgpackEncoder().encode(
++                EngineCoreOutputs(engine_index=7, prefill_phase_utilization=utilization)
++            )
++        )
++        received = await asyncio.wait_for(client.outputs_queue.get(), timeout=2)
++        assert received.prefill_phase_utilization == utilization
++        assert received.engine_index == 7
++    finally:
++        client.resources.output_queue_task.cancel()
++        await client.resources.output_queue_task
++
++
++@pytest.mark.asyncio
++async def test_api_handler_exports_metric_packet_without_touching_request_stats():
++    from types import SimpleNamespace
++    from unittest.mock import MagicMock
++
++    from vllm.v1.engine import EngineCoreOutputs
++    from vllm.v1.engine.async_llm import AsyncLLM
++
++    incoming = asyncio.Queue()
++    logger = MagicMock()
++    exported = asyncio.Event()
++    logger.record_prefill_phase.side_effect = lambda value, rank: exported.set()
++    output_processor = MagicMock()
++    frontend = SimpleNamespace(
++        engine_core=SimpleNamespace(get_output_async=incoming.get),
++        output_processor=output_processor,
++        log_stats=True,
++        logger_manager=logger,
++        renderer=SimpleNamespace(mm_processor_cache=None),
++        output_handler=None,
++    )
++    AsyncLLM._run_output_handler(frontend)
++    try:
++        incoming.put_nowait(
++            EngineCoreOutputs(engine_index=7, prefill_phase_utilization=0.0)
++        )
++        await asyncio.wait_for(exported.wait(), timeout=2)
++        logger.record_prefill_phase.assert_called_once_with(0.0, 7)
++        logger.record.assert_not_called()
++        output_processor.update_scheduler_stats.assert_not_called()
++    finally:
++        frontend.output_handler.cancel()
++        with pytest.raises(asyncio.CancelledError):
++            await frontend.output_handler
 +
 +
 +def test_cli_configuration_reaches_observability_config(monkeypatch):
@@ -412,7 +525,7 @@ index b420e84f54..a750a59402 100644
              enable_logging_iteration_details=self.enable_logging_iteration_details,
              jit_monitor_mode=self.jit_monitor_mode,
 diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
-index daf2b316d0..db68c90b79 100644
+index daf2b316d0..d911dfa674 100644
 --- a/vllm/v1/core/sched/scheduler.py
 +++ b/vllm/v1/core/sched/scheduler.py
 @@ -61,6 +61,7 @@ from vllm.v1.kv_cache_interface import (
@@ -423,7 +536,7 @@ index daf2b316d0..db68c90b79 100644
  from vllm.v1.metrics.stats import (
      PrefixCacheStats,
      RequestSpecDecodeMetrics,
-@@ -410,6 +411,17 @@ class Scheduler(SchedulerInterface):
+@@ -410,6 +411,15 @@ class Scheduler(SchedulerInterface):
          # async KV loads). Their remaining-block reservation gates async loads.
          self._inflight_prefills: set[Request] = set()
  
@@ -434,14 +547,12 @@ index daf2b316d0..db68c90b79 100644
 +                raise ValueError("Prefill phase metrics require log stats")
 +            self.prefill_phase_metrics = PrefillPhaseMetrics(
 +                phase_interval,
-+                self.vllm_config.model_config.served_model_name,
-+                self.parallel_config.data_parallel_rank,
 +            )
 +
      def _mamba_block_aligned_split(
          self,
          request: Request,
-@@ -1239,6 +1251,7 @@ class Scheduler(SchedulerInterface):
+@@ -1239,6 +1249,7 @@ class Scheduler(SchedulerInterface):
                      continue
  
                  self.running.append(request)
@@ -449,7 +560,7 @@ index daf2b316d0..db68c90b79 100644
                  if num_external_computed_tokens > 0:
                      # load_kv_async is False here
                      has_sync_kv_loads = True
-@@ -2051,6 +2064,13 @@ class Scheduler(SchedulerInterface):
+@@ -2051,6 +2062,13 @@ class Scheduler(SchedulerInterface):
                  request.status = RequestStatus.FINISHED_STOPPED
                  stopped = True
  
@@ -463,7 +574,7 @@ index daf2b316d0..db68c90b79 100644
              if new_token_ids and not self.structured_output_manager.accept_tokens(
                  request, new_token_ids
              ):
-@@ -2558,11 +2578,17 @@ class Scheduler(SchedulerInterface):
+@@ -2558,11 +2576,17 @@ class Scheduler(SchedulerInterface):
  
          return valid_requests
  
@@ -481,7 +592,19 @@ index daf2b316d0..db68c90b79 100644
          self._inflight_prefills.discard(request)
          connector_delay_free_blocks, kv_xfer_params = self._connector_finished(request)
  
-@@ -2816,6 +2842,8 @@ class Scheduler(SchedulerInterface):
+@@ -2782,6 +2806,11 @@ class Scheduler(SchedulerInterface):
+             kv_connector_stats.to_dict() if kv_connector_stats else None
+         )
+         return SchedulerStats(
++            prefill_phase_utilization=(
++                self.prefill_phase_metrics.latest_utilization()
++                if self.prefill_phase_metrics is not None
++                else None
++            ),
+             num_running_reqs=len(self.running),
+             num_waiting_reqs=len(self.waiting),
+             num_skipped_waiting_reqs=len(self.skipped_waiting),
+@@ -2816,6 +2845,8 @@ class Scheduler(SchedulerInterface):
  
      def shutdown(self) -> None:
          logger.debug_once("[shutdown] Scheduler: start")
@@ -490,12 +613,179 @@ index daf2b316d0..db68c90b79 100644
          if self.kv_event_publisher:
              self.kv_event_publisher.shutdown()
          if self.connector is not None:
+diff --git a/vllm/v1/engine/__init__.py b/vllm/v1/engine/__init__.py
+index 5ae9ee0cac..413d99c1b1 100644
+--- a/vllm/v1/engine/__init__.py
++++ b/vllm/v1/engine/__init__.py
+@@ -276,6 +276,9 @@ class EngineCoreOutputs(
+     # "old" wave, so the next wave needs to be started in other engines.
+     start_wave: int | None = None
+ 
++    # Metric-only notification from an engine to its API server(s).
++    prefill_phase_utilization: float | None = None
++
+     def __post_init__(self):
+         if self.timestamp == 0.0:
+             self.timestamp = time.monotonic()
+diff --git a/vllm/v1/engine/async_llm.py b/vllm/v1/engine/async_llm.py
+index bf3f5f420a..0aa096bfce 100644
+--- a/vllm/v1/engine/async_llm.py
++++ b/vllm/v1/engine/async_llm.py
+@@ -787,6 +787,12 @@ class AsyncLLM(EngineClient):
+                 while True:
+                     # 1) Pull EngineCoreOutputs from the EngineCore.
+                     outputs = await engine_core.get_output_async()
++                    if outputs.prefill_phase_utilization is not None:
++                        if logger_ref[0] is not None:
++                            logger_ref[0].record_prefill_phase(
++                                outputs.prefill_phase_utilization, outputs.engine_index
++                            )
++                        continue
+                     num_outputs = len(outputs.outputs)
+ 
+                     iteration_stats = (
+diff --git a/vllm/v1/engine/core.py b/vllm/v1/engine/core.py
+index ffc9a5de7e..988fbea36e 100644
+--- a/vllm/v1/engine/core.py
++++ b/vllm/v1/engine/core.py
+@@ -1129,6 +1129,13 @@ class EngineCoreProc(EngineCore):
+             )
+             self.output_thread.start()
+ 
++            if self.scheduler.prefill_phase_metrics is not None:
++                self.scheduler.prefill_phase_metrics.set_publisher(
++                    lambda value: self._publish_prefill_phase(
++                        value, len(addresses.outputs)
++                    )
++                )
++
+             # Don't complete handshake until DP coordinator ready message is
+             # received.
+             while not ready_event.wait(timeout=10):
+@@ -1413,6 +1420,15 @@ class EngineCoreProc(EngineCore):
+ 
+         raise SystemExit
+ 
++    def _publish_prefill_phase(self, utilization: float, client_count: int) -> None:
++        for client_index in range(client_count):
++            self.output_queue.put_nowait(
++                (
++                    client_index,
++                    EngineCoreOutputs(prefill_phase_utilization=utilization),
++                )
++            )
++
+     def _maybe_publish_request_counts(self):
+         if not self.publish_dp_lb_stats:
+             return
+diff --git a/vllm/v1/engine/core_client.py b/vllm/v1/engine/core_client.py
+index c354ba699c..ed8d547da3 100644
+--- a/vllm/v1/engine/core_client.py
++++ b/vllm/v1/engine/core_client.py
+@@ -1153,7 +1153,11 @@ class AsyncMPClient(MPClient):
+                             return
+                         await output_handler(_self, outputs)
+ 
+-                    if outputs.outputs or outputs.scheduler_stats:
++                    if (
++                        outputs.outputs
++                        or outputs.scheduler_stats
++                        or outputs.prefill_phase_utilization is not None
++                    ):
+                         outputs_queue.put_nowait(outputs)
+             except Exception as e:
+                 outputs_queue.put_nowait(e)
+diff --git a/vllm/v1/engine/llm_engine.py b/vllm/v1/engine/llm_engine.py
+index 32096079e0..af4961e51e 100644
+--- a/vllm/v1/engine/llm_engine.py
++++ b/vllm/v1/engine/llm_engine.py
+@@ -311,6 +311,13 @@ class LLMEngine:
+         with record_function_or_nullcontext("llm_engine step: get_output"):
+             outputs = self.engine_core.get_output()
+ 
++        if outputs.prefill_phase_utilization is not None:
++            if self.logger_manager is not None:
++                self.logger_manager.record_prefill_phase(
++                    outputs.prefill_phase_utilization, outputs.engine_index
++                )
++            return []
++
+         # 2) Process EngineCoreOutputs.
+         with record_function_or_nullcontext("llm_engine step: process_outputs"):
+             iteration_stats = (
+diff --git a/vllm/v1/metrics/loggers.py b/vllm/v1/metrics/loggers.py
+index 3a8adb6e32..c4d961918f 100644
+--- a/vllm/v1/metrics/loggers.py
++++ b/vllm/v1/metrics/loggers.py
+@@ -71,6 +71,10 @@ class StatLoggerBase(ABC):
+     def record_sleep_state(self, is_awake: int, level: int):  # noqa
+         pass
+ 
++    def record_prefill_phase(self, utilization: float, engine_idx: int):  # noqa: B027
++        """Optional export hook; request logging remains unchanged."""
++        pass
++
+ 
+ def load_stat_logger_plugin_factories() -> list[StatLoggerFactory]:
+     factories: list[StatLoggerFactory] = []
+@@ -479,6 +483,19 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
+         }
+         per_engine_labelvalues = self.per_engine_labelvalues
+ 
++        self.gauge_prefill_phase: dict[int, Gauge] = {}
++        if vllm_config.observability_config.prefill_phase_metrics_interval > 0:
++            gauge_prefill_phase = self._gauge_cls(
++                name="vllm:prefill_phase_utilization",
++                documentation="Request prefill phase time coverage in the last "
++                "completed window, including in-phase waits; not device utilization.",
++                labelnames=labelnames,
++                multiprocess_mode="mostrecent",
++            )
++            self.gauge_prefill_phase = create_metric_per_engine(
++                gauge_prefill_phase, per_engine_labelvalues
++            )
++
+         self.spec_decoding_prom = self._spec_decoding_cls(
+             vllm_config.speculative_config,
+             labelnames,
+@@ -1023,6 +1040,10 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
+     ):
+         """Log to prometheus."""
+         if scheduler_stats is not None:
++            if scheduler_stats.prefill_phase_utilization is not None:
++                self.record_prefill_phase(
++                    scheduler_stats.prefill_phase_utilization, engine_idx
++                )
+             self.gauge_scheduler_running[engine_idx].set(
+                 scheduler_stats.num_running_reqs
+             )
+@@ -1178,6 +1199,9 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
+                     finished_request.max_tokens_param
+                 )
+ 
++    def record_prefill_phase(self, utilization: float, engine_idx: int):
++        self.gauge_prefill_phase[engine_idx].set(utilization)
++
+     def record_sleep_state(self, sleep: int = 0, level: int = 0):
+         awake = 1
+         discard_all = 0
+@@ -1286,6 +1310,10 @@ class StatLoggerManager:
+         for logger in self.stat_loggers:
+             logger.record_sleep_state(sleep, level)
+ 
++    def record_prefill_phase(self, utilization: float, engine_idx: int):
++        for stat_logger in self.stat_loggers:
++            stat_logger.record_prefill_phase(utilization, engine_idx)
++
+     def log(self):
+         for logger in self.stat_loggers:
+             logger.log()
 diff --git a/vllm/v1/metrics/prefill_phase.py b/vllm/v1/metrics/prefill_phase.py
 new file mode 100644
-index 0000000000..e66a99abfb
+index 0000000000..176bb46dc7
 --- /dev/null
 +++ b/vllm/v1/metrics/prefill_phase.py
-@@ -0,0 +1,127 @@
+@@ -0,0 +1,124 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""Request-phase interval coverage, not device execution utilization."""
@@ -504,8 +794,6 @@ index 0000000000..e66a99abfb
 +import threading
 +import time
 +from collections.abc import Callable
-+
-+from prometheus_client import REGISTRY, CollectorRegistry, Gauge
 +
 +
 +class PrefillPhaseCoverage:
@@ -565,27 +853,15 @@ index 0000000000..e66a99abfb
 +    def __init__(
 +        self,
 +        window_seconds: float,
-+        model_name: str,
-+        engine_index: int,
 +        *,
-+        registry: CollectorRegistry = REGISTRY,
 +        clock: Callable[[], float] = time.monotonic,
 +    ):
 +        self._clock = clock
 +        self._coverage = PrefillPhaseCoverage(window_seconds, clock())
 +        self._lock = threading.Lock()
 +        self._stop_event = threading.Event()
-+        self._registry = registry
-+        self._metric = Gauge(
-+            "vllm:prefill_phase_utilization",
-+            "Fraction of the last completed window with at least one request "
-+            "between first scheduling and first token or termination. Includes "
-+            "in-phase waits; not device execution utilization.",
-+            labelnames=["model_name", "engine"],
-+            multiprocess_mode="livemostrecent",
-+            registry=registry,
-+        )
-+        self._gauge = self._metric.labels(model_name, str(engine_index))
++        self._publisher: Callable[[float], None] | None = None
++        self._published_window_start = self._coverage.window_start
 +        self._thread = threading.Thread(
 +            target=self._run, name="prefill-phase-metrics", daemon=True
 +        )
@@ -604,9 +880,22 @@ index 0000000000..e66a99abfb
 +    def publish(self) -> float | None:
 +        with self._lock:
 +            utilization = self._coverage.advance(self._clock())
-+            if utilization is not None:
-+                self._gauge.set(utilization)
++            if (
++                utilization is not None
++                and self._coverage.window_start != self._published_window_start
++                and self._publisher is not None
++            ):
++                self._publisher(utilization)
++                self._published_window_start = self._coverage.window_start
 +            return utilization
++
++    def set_publisher(self, publisher: Callable[[float], None]) -> None:
++        with self._lock:
++            self._publisher = publisher
++
++    def latest_utilization(self) -> float | None:
++        with self._lock:
++            return self._coverage.latest_utilization
 +
 +    def _run(self) -> None:
 +        while not self._stop_event.is_set():
@@ -621,8 +910,19 @@ index 0000000000..e66a99abfb
 +    def shutdown(self) -> None:
 +        self._stop_event.set()
 +        self._thread.join()
-+        self._gauge.set(0.0)
-+        self._registry.unregister(self._metric)
+diff --git a/vllm/v1/metrics/stats.py b/vllm/v1/metrics/stats.py
+index 24e07e57cc..402fa739da 100644
+--- a/vllm/v1/metrics/stats.py
++++ b/vllm/v1/metrics/stats.py
+@@ -213,6 +213,8 @@ class SchedulerStats:
+ 
+     perf_stats: PerfStats | None = None
+ 
++    prefill_phase_utilization: float | None = None
++
+ 
+ @dataclass
+ class RequestStateStats:
 -- 
 2.53.0
 
