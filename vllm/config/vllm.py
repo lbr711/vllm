@@ -38,6 +38,7 @@ from .compilation import (
     prefill_cudagraph_capture_grid,
     varlen_decode_cudagraph_capture_grid,
 )
+from .container_snapshot import SnapshotConfig
 from .device import DeviceConfig
 from .diffusion import DiffusionConfig
 from .ec_manager_config import EncoderCacheManagerConfig
@@ -453,6 +454,8 @@ class VllmConfig:
     """The configurations for custom encoder cache manager."""
     reasoning_config: ReasoningConfig | None = None
     """The configurations for reasoning model."""
+    snapshot_config: SnapshotConfig | None = None
+    """Container snapshot configuration."""
     # some opaque config, only used to provide additional information
     # for the hash computation, mainly used for testing, debugging or out of
     # tree config registration.
@@ -1488,6 +1491,9 @@ class VllmConfig:
         # Models may have supplied their own DCP defaults above; anything still
         # unset falls back to the stock ones.
         self.parallel_config.set_dcp_defaults()
+
+        if self.snapshot_config is not None:
+            self.parallel_config.reserve_snapshot_ports()
 
         if self.model_config is not None:
             # Normalize EPLB num_redundant_experts before verification.

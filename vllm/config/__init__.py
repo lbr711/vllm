@@ -10,6 +10,7 @@ from vllm.config.compilation import (
     CUDAGraphMode,
     PassConfig,
 )
+from vllm.config.container_snapshot import SnapshotConfig
 from vllm.config.device import DeviceConfig
 from vllm.config.diffusion import DiffusionConfig
 from vllm.config.ec_manager_config import EncoderCacheManagerConfig
@@ -128,6 +129,8 @@ __all__ = [
     "ReasoningConfig",
     # From vllm.config.scheduler
     "SchedulerConfig",
+    # From vllm.config.container_snapshot
+    "SnapshotConfig",
     # From vllm.config.speculative
     "SpeculativeConfig",
     # From vllm.config.speech_to_text
