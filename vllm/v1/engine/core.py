@@ -29,7 +29,6 @@ from vllm.config.watermarking import warn_watermarking_override
 from vllm.container_snapshot.kv_connector_lifecycle import (
     refresh_scheduler_handshake_metadata_after_snapshot_restore,
     rotate_engine_id,
-    snapshot_scheduler_runtime,
 )
 from vllm.container_snapshot.utils import is_restore
 from vllm.distributed import (
@@ -2708,10 +2707,8 @@ class EngineCoreProc(EngineCore):
 
     def suspend(self, model_save_path: str | None = None) -> None:
         self.model_executor.suspend(model_save_path)
-        snapshot_scheduler_runtime(self, "suspend")
 
     def device_unlock(self) -> None:
-        snapshot_scheduler_runtime(self, "device_unlock")
         self.model_executor.device_unlock()
         config = self.vllm_config.snapshot_config
         if config and config.defer_kv_pool and self.scheduler.connector is not None:
@@ -2723,7 +2720,6 @@ class EngineCoreProc(EngineCore):
         model_path: str | None = None,
     ) -> None:
         assert data_parallel_master_ip is not None
-        snapshot_scheduler_runtime(self, "resume")
         with self._transport_lock:
             if not self._transport_reconnected:
                 self._reconnect_transport(data_parallel_master_ip)

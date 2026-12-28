@@ -223,8 +223,9 @@ spec:
 
 ## Standalone KV pools with container checkpoints
 
-For an Ascend standalone KV pool managed by an external container orchestrator,
-set `defer_kv_pool` in `--snapshot-config` to delay pool clients until
+Container snapshots with AscendStore require a standalone Mooncake or
+Memcache provider. Set `defer_kv_pool` to `true` in `--snapshot-config`
+to delay pool clients until
 `device_unlock` on the source or `resume` on a restored replica. The orchestrator
 starts the local storage process outside the checkpoint. Keep the external
 pool master or metadata service reachable at the configured address.
