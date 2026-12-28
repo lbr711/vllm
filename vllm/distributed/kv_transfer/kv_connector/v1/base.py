@@ -468,6 +468,10 @@ class KVConnectorBase_V1(ABC):
         """
         return None
 
+    def activate_deferred_kv_pool(self) -> None:
+        """Attach a standalone pool after checkpoint or restore, if deferred."""
+        return None
+
     def prepare_for_snapshot_restore(self) -> None:
         """Release old transport resources before rebuilding process groups.
 

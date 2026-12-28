@@ -264,6 +264,22 @@ async def test_snapshot_health_waits_for_suspend_on_cold_start():
 
 
 @pytest.mark.asyncio
+async def test_deferred_pool_separates_checkpoint_from_serving_readiness():
+    request = _request()
+    request.app.state.args.snapshot_config = SnapshotConfig(defer_kv_pool=True)
+    monitor = request.app.state.snapshot_monitor
+    monitor.mark_suspend_done()
+    with patch(
+        "vllm.entrypoints.serve.container_snapshot.api_router.is_restore",
+        return_value=False,
+    ):
+        assert (await snapshot_health(request, checkpoint=True)).status_code == 200
+        assert (await snapshot_health(request)).status_code == 202
+        monitor.mark_unlock_done()
+        assert (await snapshot_health(request)).status_code == 200
+
+
+@pytest.mark.asyncio
 async def test_snapshot_health_waits_for_resume_after_restore():
     request = _request()
     request.app.state.snapshot_monitor.mark_suspend_done()

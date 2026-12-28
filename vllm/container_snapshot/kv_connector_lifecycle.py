@@ -36,7 +36,11 @@ def snapshot_scheduler_runtime(engine_core: SnapshotEngine, operation: str) -> N
     """Snapshot the EngineCore device runtime used by Mooncake pooling."""
     config = engine_core.vllm_config
     kv_config = config.kv_transfer_config
-    if config.snapshot_config is None or kv_config is None:
+    if (
+        config.snapshot_config is None
+        or config.snapshot_config.defer_kv_pool
+        or kv_config is None
+    ):
         return
     if not _has_mooncake_pool(
         kv_config.kv_connector, kv_config.kv_connector_extra_config

@@ -7,6 +7,7 @@ from unittest.mock import Mock, call, patch
 
 import pytest
 
+from vllm.config import SnapshotConfig
 from vllm.container_snapshot.kv_connector_lifecycle import (
     refresh_scheduler_handshake_metadata_after_snapshot_restore,
     rotate_engine_id,
@@ -35,7 +36,7 @@ from vllm.container_snapshot.kv_connector_lifecycle import (
 def test_scheduler_runtime_only_snapshots_mooncake_pool(name, extra, enabled, expected):
     engine = SimpleNamespace(
         vllm_config=SimpleNamespace(
-            snapshot_config=object() if enabled else None,
+            snapshot_config=SnapshotConfig() if enabled else None,
             kv_transfer_config=SimpleNamespace(
                 kv_connector=name, kv_connector_extra_config=extra
             ),
@@ -61,7 +62,7 @@ def test_scheduler_runtime_only_snapshots_mooncake_pool(name, extra, enabled, ex
 def test_scheduler_runtime_stops_on_restore_error():
     engine = SimpleNamespace(
         vllm_config=SimpleNamespace(
-            snapshot_config=object(),
+            snapshot_config=SnapshotConfig(),
             kv_transfer_config=SimpleNamespace(
                 kv_connector="AscendStoreConnector", kv_connector_extra_config={}
             ),

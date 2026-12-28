@@ -47,14 +47,20 @@ def ensure_snapshot_metadata_for_remote_dp(request: Request) -> None:
 
 
 @health_router.get("/snapshot/health", response_class=Response)
-async def snapshot_health(raw_request: Request) -> Response:
+async def snapshot_health(raw_request: Request, checkpoint: bool = False) -> Response:
     try:
         await engine_client(raw_request).check_health()
     except EngineDeadError:
         return Response(status_code=HTTPStatus.SERVICE_UNAVAILABLE)
 
     monitor = snapshot_monitor(raw_request)
-    ready = monitor.is_resume_done if is_restore() else monitor.is_suspend_done
+    config = raw_request.app.state.args.snapshot_config
+    if is_restore():
+        ready = monitor.is_resume_done
+    elif config.defer_kv_pool and not checkpoint:
+        ready = monitor.is_unlock_done
+    else:
+        ready = monitor.is_suspend_done
     status_code = HTTPStatus.OK if ready else HTTPStatus.ACCEPTED
     return Response(status_code=status_code)
 

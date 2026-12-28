@@ -14,6 +14,9 @@ class SnapshotConfig:
     enable_auto_checkpoint: bool = False
     """Whether to manage the checkpoint lifecycle with the snapshot sentinel."""
 
+    defer_kv_pool: bool = False
+    """Activate standalone KV pool clients only after unlock or restore."""
+
     def __post_init__(self) -> None:
         if self.enable_auto_checkpoint and self.snapshot_metadata is None:
             raise ValueError(

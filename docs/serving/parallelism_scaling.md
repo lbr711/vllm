@@ -221,6 +221,19 @@ spec:
 !!! tip "Pre-download Hugging Face models"
     If you use Hugging Face models, downloading the model before starting vLLM is recommended. Download the model on every node to the same path, or store the model on a distributed file system accessible by all nodes. Then pass the path to the model in place of the repository ID. Otherwise, supply a Hugging Face token by appending `-e HF_TOKEN=<TOKEN>` to `run_cluster.sh`.
 
+## Standalone KV pools with container checkpoints
+
+For an Ascend standalone KV pool managed by an external container orchestrator,
+set `defer_kv_pool` in `--snapshot-config` to delay pool clients until
+`device_unlock` on the source or `resume` on a restored replica. The orchestrator
+starts the local storage process outside the checkpoint. Keep the external
+pool master or metadata service reachable at the configured address.
+
+With automatic checkpoints, `/snapshot/health?checkpoint=true` reports when
+the source can be checkpointed. Wait for both the storage process and
+`/snapshot/health` to be ready before routing requests. This option does not
+defer P2P connectors or enable process-level initialized snapshots.
+
 ## Troubleshooting distributed deployments
 
 For information about distributed debugging, see [Troubleshooting distributed deployments](distributed_troubleshooting.md).

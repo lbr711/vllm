@@ -7,6 +7,7 @@ from unittest.mock import Mock, call, patch
 
 import pytest
 
+from vllm.config import SnapshotConfig
 from vllm.v1.engine.core import EngineCoreProc
 from vllm.v1.executor.abstract import Executor
 
@@ -72,6 +73,32 @@ def test_scheduler_runtime_order_at_snapshot_boundary():
         "scheduler_resume",
         "worker_resume",
     ]
+
+
+@pytest.mark.parametrize("restore", [False, True])
+def test_standalone_pool_activates_after_workers_without_scheduler_acl(restore):
+    engine = _engine(transport_reconnected=True)
+    engine.vllm_config.snapshot_config = SnapshotConfig(defer_kv_pool=True)
+    engine.vllm_config.kv_transfer_config = Mock(
+        is_kv_producer=False,
+        is_kv_consumer=True,
+        kv_connector="AscendStoreConnector",
+        kv_connector_extra_config={},
+        engine_id="pool",
+    )
+    events = []
+    engine.model_executor.device_unlock.side_effect = lambda: events.append("unlock")
+    engine.model_executor.resume.side_effect = lambda *_: events.append("resume")
+    engine.scheduler.connector.activate_deferred_kv_pool.side_effect = lambda: (
+        events.append("pool")
+    )
+    with patch("vllm.v1.engine.core.get_ip", return_value="10.0.0.2"):
+        EngineCoreProc.suspend(engine)
+        if restore:
+            EngineCoreProc.resume(engine, "10.0.0.3")
+        else:
+            EngineCoreProc.device_unlock(engine)
+    assert events == ["resume" if restore else "unlock", "pool"]
 
 
 def test_model_executor_delegates_lifecycle_to_workers():

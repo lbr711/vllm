@@ -287,6 +287,10 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             )
         return ret
 
+    def activate_deferred_kv_pool(self) -> None:
+        for connector in self._connectors:
+            connector.activate_deferred_kv_pool()
+
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
         for c in self._connectors:
             c.register_kv_caches(kv_caches)

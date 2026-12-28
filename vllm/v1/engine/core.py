@@ -2713,6 +2713,9 @@ class EngineCoreProc(EngineCore):
     def device_unlock(self) -> None:
         snapshot_scheduler_runtime(self, "device_unlock")
         self.model_executor.device_unlock()
+        config = self.vllm_config.snapshot_config
+        if config and config.defer_kv_pool and self.scheduler.connector is not None:
+            self.scheduler.connector.activate_deferred_kv_pool()
 
     def resume(
         self,
@@ -2763,6 +2766,10 @@ class EngineCoreProc(EngineCore):
             self.dp_group, self.dp_store = parallel_config.stateless_init_dp_group(
                 return_store=True
             )
+
+        config = self.vllm_config.snapshot_config
+        if config and config.defer_kv_pool and self.scheduler.connector is not None:
+            self.scheduler.connector.activate_deferred_kv_pool()
 
         # Must after worker rebuild
         refresh_scheduler_handshake_metadata_after_snapshot_restore(self)
