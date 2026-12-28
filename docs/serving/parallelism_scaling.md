@@ -229,10 +229,11 @@ set `defer_kv_pool` in `--snapshot-config` to delay pool clients until
 starts the local storage process outside the checkpoint. Keep the external
 pool master or metadata service reachable at the configured address.
 
-With automatic checkpoints, `/snapshot/health?checkpoint=true` reports when
-the source can be checkpointed. Wait for both the storage process and
-`/snapshot/health` to be ready before routing requests. This option does not
-defer P2P connectors or enable process-level initialized snapshots.
+With automatic checkpoints, `/snapshot/health` returns 200 on the source
+after suspend. This signals that the source can be checkpointed, not that
+its pool clients are ready. On a restored replica, the same endpoint waits
+for resume, including pool client initialization. This option does not defer
+P2P connectors or enable process-level initialized snapshots.
 
 ## Troubleshooting distributed deployments
 
